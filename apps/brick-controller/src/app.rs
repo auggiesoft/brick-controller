@@ -78,7 +78,16 @@ fn run_wired(_screen: &Renderer, _pad: &mut Pad) -> Result<(), String> {
 
 pub(crate) fn run() -> Result<(), String> {
     eprintln!("brick-controller {VERSION}");
-    let canvas = Canvas::open("/dev/fb0").map_err(|e| format!("framebuffer: {e}"))?;
+    let canvas = if Model::current() == Model::SmartProS {
+        Canvas::open_drm("/dev/dri/card0")
+            .or_else(|e| {
+                eprintln!("drm: /dev/dri/card0 failed ({e}), falling back to /dev/fb0");
+                Canvas::open("/dev/fb0")
+            })
+            .map_err(|e| format!("display: {e}"))?
+    } else {
+        Canvas::open("/dev/fb0").map_err(|e| format!("framebuffer: {e}"))?
+    };
     let theme = Theme::load();
     let mut fonts = Fonts::load(&crate::ui::font_paths());
     fonts.set_scale(crate::ui::layout_scale(&canvas));

@@ -11,6 +11,7 @@
 //! - `png`: screenshots.
 
 pub mod canvas;
+mod drm;
 pub mod input;
 pub mod png;
 pub mod text;

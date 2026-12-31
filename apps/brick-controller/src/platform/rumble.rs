@@ -25,6 +25,8 @@ use std::time::Duration;
 
 const GPIO: &str = "/sys/class/gpio/gpio227/value";
 const VOLTAGE: &str = "/sys/class/motor/voltage";
+const TG5050_GPIO: &str = "/sys/class/gpio/gpio236/value";
+const TG5050_LEVEL: &str = "/sys/class/motor/level";
 const CYCLE: Duration = Duration::from_millis(20);
 /// Below this the motor would only twitch; it stays off.
 const LEAST: u8 = 12;
@@ -44,9 +46,27 @@ pub fn on_time(level: u8) -> Duration {
     }
 }
 
+/// Scale an 8-bit rumble request to the Smart Pro S 16-bit PWM motor level.
+pub fn pwm_level(level: u8) -> u16 {
+    if level < LEAST {
+        0
+    } else {
+        (level as u16) * 257
+    }
+}
+
 fn set_voltage(value: u32) {
     if let Ok(mut file) = OpenOptions::new().write(true).open(VOLTAGE) {
         let _ = write!(file, "{value}");
+    }
+}
+
+fn set_pwm_motor(level: u16) {
+    if let Ok(mut file) = OpenOptions::new().write(true).open(TG5050_LEVEL) {
+        let _ = write!(file, "{level}");
+    }
+    if let Ok(mut file) = OpenOptions::new().write(true).open(TG5050_GPIO) {
+        let _ = file.write_all(if level > 0 { b"1" } else { b"0" });
     }
 }
 
@@ -54,12 +74,44 @@ impl Rumble {
     /// None when the pin is not there (another device, or spruce never
     /// exported it): the gamepad works the same, without rumble.
     pub fn open() -> Option<Self> {
-        if Model::current() == Model::Rg40xxH {
+        let model = Model::current();
+        if model == Model::Rg40xxH {
             return None;
+        }
+        if model == Model::SmartProS {
+            let mut gpio = OpenOptions::new().write(true).open(TG5050_GPIO).ok()?;
+            let _ = gpio.write_all(b"0");
+            set_pwm_motor(0);
+            eprintln!("rumble: {model:?}, PWM motor on {TG5050_GPIO}");
+            let level = Arc::new(AtomicU8::new(0));
+            let running = Arc::new(AtomicBool::new(true));
+            let (l, r) = (Arc::clone(&level), Arc::clone(&running));
+            let thread = std::thread::spawn(move || {
+                let mut current = 0u16;
+                while r.load(Ordering::Relaxed) {
+                    let want = pwm_level(l.load(Ordering::Relaxed));
+                    if want != current {
+                        if let Ok(mut lvl) = OpenOptions::new().write(true).open(TG5050_LEVEL) {
+                            let _ = write!(lvl, "{want}");
+                        }
+                        let _ = gpio.write_all(if want > 0 { b"1" } else { b"0" });
+                        current = want;
+                    }
+                    std::thread::sleep(CYCLE);
+                }
+                if let Ok(mut lvl) = OpenOptions::new().write(true).open(TG5050_LEVEL) {
+                    let _ = write!(lvl, "0");
+                }
+                let _ = gpio.write_all(b"0");
+            });
+            return Some(Self {
+                level,
+                running,
+                thread: Some(thread),
+            });
         }
         let mut file = OpenOptions::new().write(true).open(GPIO).ok()?;
         let _ = file.write_all(b"0");
-        let model = Model::current();
         set_voltage(model.rumble_voltage());
         eprintln!(
             "rumble: {model:?}, motor voltage {} uV",
@@ -113,18 +165,26 @@ impl Drop for Rumble {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        // Leave the driver at its idle voltage rather than at the Brick Pro
-        // cap: NextUI sets the voltage it wants on its next rumble pulse, but
-        // an idle shell should not inherit the 2.5 V session setting.
-        set_voltage(Model::idle_rumble_voltage());
+        if Model::current() == Model::SmartProS {
+            set_pwm_motor(0);
+        } else {
+            // Leave the driver at its idle voltage rather than at the Brick Pro
+            // cap: NextUI sets the voltage it wants on its next rumble pulse, but
+            // an idle shell should not inherit the 2.5 V session setting.
+            set_voltage(Model::idle_rumble_voltage());
+        }
     }
 }
 
 /// Stop the motor directly. `launch.sh` calls this through `restore` after a
 /// crash, when no `Rumble` value got the chance to drop.
 pub fn stop() {
-    if Model::current() == Model::Rg40xxH {
+    let model = Model::current();
+    if model == Model::Rg40xxH {
         return;
+    }
+    if model == Model::SmartProS || std::path::Path::new(TG5050_LEVEL).exists() {
+        set_pwm_motor(0);
     }
     if let Ok(mut file) = OpenOptions::new().write(true).open(GPIO) {
         let _ = file.write_all(b"0");
@@ -142,5 +202,13 @@ mod tests {
         assert_eq!(on_time(LEAST - 1), Duration::ZERO, "too weak to feel");
         assert_eq!(on_time(255), CYCLE);
         assert_eq!(on_time(128), CYCLE * 128 / 255);
+    }
+
+    #[test]
+    fn pwm_level_scales_to_16_bit_range() {
+        assert_eq!(pwm_level(0), 0);
+        assert_eq!(pwm_level(LEAST - 1), 0);
+        assert_eq!(pwm_level(255), u16::MAX);
+        assert_eq!(pwm_level(128), 128 * 257);
     }
 }

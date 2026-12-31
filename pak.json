@@ -20,5 +20,5 @@
     "brick-ui-mockups/actual/confirm.png",
     "brick-ui-mockups/actual/hold.png"
   ],
-  "platforms": ["tg5040", "h700"]
+  "platforms": ["tg5040", "tg5050", "h700"]
 }

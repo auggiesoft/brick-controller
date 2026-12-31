@@ -1,11 +1,13 @@
 // Copyright 2026 the Brick Controller contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The panel backlight, driven through the vendor display node.
+//! The panel backlight, driven through the vendor display node or sysfs.
 //!
-//! NextUI and spruce use the same two ioctls: `0x103` returns the current raw
-//! brightness, `0x102` sets it. H700 also needs the framebuffer blanked and
-//! unblanked, as NextUI does when switching off the built-in panel.
+//! NextUI and spruce use the same two `/dev/disp` ioctls on `tg5040` and
+//! `h700`: `0x103` returns the current raw brightness, `0x102` sets it. H700
+//! also needs the framebuffer blanked and unblanked. The Smart Pro S (`tg5050`)
+//! has no `/dev/disp` and exposes `/sys/class/backlight/backlight0/brightness`
+//! (0..=255) instead.
 //!
 //! A raw value is remembered on disk before the panel is switched off. If the
 //! process is killed, `restore` can put the panel back even when no `Backlight`
@@ -15,9 +17,10 @@ use super::model::Model;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const DISP: &str = "/dev/disp";
+const SYSFS_BACKLIGHT: &str = "/sys/class/backlight/backlight0/brightness";
 const FB_BLANK: &str = "/sys/class/graphics/fb0/blank";
 const DISP_LCD_SET_BRIGHTNESS: libc::c_ulong = 0x102;
 const DISP_LCD_GET_BRIGHTNESS: libc::c_ulong = 0x103;
@@ -25,6 +28,44 @@ const DISP_LCD_GET_BRIGHTNESS: libc::c_ulong = 0x103;
 /// NextUI's mid brightness on the Brick.
 const DEFAULT_BRIGHTNESS: u16 = 96;
 const RESTORE_FILE: &str = "screen-off";
+
+enum Backend {
+    Disp(File),
+    Sysfs(PathBuf),
+}
+
+impl Backend {
+    fn open() -> Option<Self> {
+        if Model::current() == Model::SmartProS {
+            let path = PathBuf::from(SYSFS_BACKLIGHT);
+            if path.exists() {
+                return Some(Self::Sysfs(path));
+            }
+        }
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(DISP) {
+            return Some(Self::Disp(file));
+        }
+        let path = PathBuf::from(SYSFS_BACKLIGHT);
+        if path.exists() {
+            return Some(Self::Sysfs(path));
+        }
+        None
+    }
+
+    fn get_raw(&self) -> Option<u16> {
+        match self {
+            Self::Disp(file) => get_raw_disp(file),
+            Self::Sysfs(path) => get_raw_sysfs(path),
+        }
+    }
+
+    fn set_raw(&self, value: u16) -> io::Result<()> {
+        match self {
+            Self::Disp(file) => set_raw_disp(file, value),
+            Self::Sysfs(path) => set_raw_sysfs(path, value),
+        }
+    }
+}
 
 fn restore_path() -> PathBuf {
     crate::paths::data_dir().join(RESTORE_FILE)
@@ -38,7 +79,7 @@ fn ioctl(fd: libc::c_int, request: libc::c_ulong, args: &mut [libc::c_ulong; 4])
     unsafe { libc::ioctl(fd, request as _, args.as_mut_ptr()) }
 }
 
-fn get_raw(file: &File) -> Option<u16> {
+fn get_raw_disp(file: &File) -> Option<u16> {
     let mut args = [0; 4];
     let value = ioctl(file.as_raw_fd(), DISP_LCD_GET_BRIGHTNESS, &mut args);
     (0..=u8::MAX as libc::c_int)
@@ -46,12 +87,25 @@ fn get_raw(file: &File) -> Option<u16> {
         .then_some(value as u16)
 }
 
-fn set_raw(file: &File, value: u16) -> io::Result<()> {
+fn set_raw_disp(file: &File, value: u16) -> io::Result<()> {
     let mut args = [0, value as libc::c_ulong, 0, 0];
     if ioctl(file.as_raw_fd(), DISP_LCD_SET_BRIGHTNESS, &mut args) < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn get_raw_sysfs(path: &Path) -> Option<u16> {
+    fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|value| *value <= u8::MAX as u16)
+}
+
+fn set_raw_sysfs(path: &Path, value: u16) -> io::Result<()> {
+    fs::write(path, format!("{value}\n"))
 }
 
 /// Parse the two shapes sysfs uses for the HDMI cable state.
@@ -65,15 +119,16 @@ fn hdmi_connected() -> bool {
             .is_ok_and(|state| parse_hdmi_state(&state))
 }
 
-fn show_panel(file: &File, brightness: u16, h700: bool) -> io::Result<()> {
-    // Unblank whenever the node exists, not only when `DEVICE` says H700: a
-    // crash restore can run without `DEVICE` and must not leave fb0 dark.
-    let unblank = if h700 || std::path::Path::new(FB_BLANK).exists() {
+fn show_panel(backend: &Backend, brightness: u16, h700: bool) -> io::Result<()> {
+    // Unblank whenever the node exists on /dev/disp systems, not only when
+    // `DEVICE` says H700: a crash restore can run without `DEVICE` and must
+    // not leave fb0 dark. On sysfs-only panels (tg5050), leave fb0 blank alone.
+    let unblank = if h700 || (matches!(backend, Backend::Disp(_)) && Path::new(FB_BLANK).exists()) {
         fs::write(FB_BLANK, "0\n")
     } else {
         Ok(())
     };
-    let restored = set_raw(file, brightness);
+    let restored = backend.set_raw(brightness);
     if let (Err(unblank_error), Err(brightness_error)) = (&unblank, &restored) {
         eprintln!(
             "display: unblank failed: {unblank_error}; brightness failed: {brightness_error}"
@@ -111,7 +166,7 @@ fn save_restore(value: u16) -> io::Result<()> {
 /// the session is preserved. A dark panel at start uses the on-disk marker from
 /// the previous run instead.
 pub struct Backlight {
-    file: Option<File>,
+    backend: Option<Backend>,
     h700: bool,
     saved: u16,
     off: bool,
@@ -120,8 +175,8 @@ pub struct Backlight {
 impl Backlight {
     pub fn open() -> Self {
         let h700 = Model::current() == Model::Rg40xxH;
-        let file = OpenOptions::new().read(true).write(true).open(DISP).ok();
-        let current = file.as_ref().and_then(get_raw);
+        let backend = Backend::open();
+        let current = backend.as_ref().and_then(Backend::get_raw);
         // A marker left by a crash says what to restore; a usable current
         // value is fresher, so it wins and the stale marker is discarded.
         let saved = match (current, read_restore()) {
@@ -132,11 +187,13 @@ impl Backlight {
             (_, Some(value)) => value,
             _ => DEFAULT_BRIGHTNESS,
         };
-        if file.is_none() {
-            eprintln!("display: {DISP} not available; the panel is left alone");
+        if backend.is_none() {
+            eprintln!(
+                "display: neither {DISP} nor {SYSFS_BACKLIGHT} available; the panel is left alone"
+            );
         }
         Self {
-            file,
+            backend,
             h700,
             saved,
             off: false,
@@ -154,20 +211,20 @@ impl Backlight {
         if self.off {
             return true;
         }
-        let Some(file) = &self.file else {
+        let Some(backend) = &self.backend else {
             return false;
         };
         if self.h700 && hdmi_connected() {
             return false;
         }
-        if let Some(current) = get_raw(file).filter(|value| *value > 0) {
+        if let Some(current) = backend.get_raw().filter(|value| *value > 0) {
             self.saved = current;
         }
         if let Err(e) = save_restore(self.saved) {
             eprintln!("display: could not save brightness: {e}");
             return false;
         }
-        let result = set_raw(file, 0).and_then(|()| {
+        let result = backend.set_raw(0).and_then(|()| {
             if self.h700 {
                 fs::write(FB_BLANK, "1\n")
             } else {
@@ -175,7 +232,7 @@ impl Backlight {
             }
         });
         if let Err(e) = result {
-            if show_panel(file, self.saved, self.h700).is_ok() {
+            if show_panel(backend, self.saved, self.h700).is_ok() {
                 let _ = fs::remove_file(restore_path());
             }
             eprintln!("display: could not turn the panel off: {e}");
@@ -194,8 +251,8 @@ impl Backlight {
         if !self.off {
             return true;
         }
-        if let Some(file) = &self.file {
-            if let Err(e) = show_panel(file, self.saved, self.h700) {
+        if let Some(backend) = &self.backend {
+            if let Err(e) = show_panel(backend, self.saved, self.h700) {
                 eprintln!("display: could not turn the panel on: {e}");
                 return false;
             }
@@ -221,14 +278,30 @@ pub fn restore() -> io::Result<()> {
     let Some(saved) = read_restore() else {
         return Ok(());
     };
-    let file = OpenOptions::new().read(true).write(true).open(DISP)?;
-    show_panel(&file, saved, Model::current() == Model::Rg40xxH)?;
+    let Some(backend) = Backend::open() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no display backlight node available",
+        ));
+    };
+    show_panel(&backend, saved, Model::current() == Model::Rg40xxH)?;
     fs::remove_file(restore_path())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sysfs_backlight_reads_and_writes_levels() {
+        let path =
+            std::env::temp_dir().join(format!("brick-controller-backlight-{}", std::process::id()));
+        set_raw_sysfs(&path, 52).unwrap();
+        assert_eq!(get_raw_sysfs(&path), Some(52));
+        set_raw_sysfs(&path, 0).unwrap();
+        assert_eq!(get_raw_sysfs(&path), Some(0));
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn hdmi_state_accepts_both_sysfs_shapes() {
@@ -246,19 +319,19 @@ mod tests {
         assert_eq!(Model::current(), Model::Rg40xxH);
         assert!(!hdmi_connected());
         let mut panel = Backlight::open();
-        let original = get_raw(panel.file.as_ref().unwrap()).unwrap();
+        let original = panel.backend.as_ref().unwrap().get_raw().unwrap();
         assert!(original > 0);
 
         assert!(panel.off());
-        assert_eq!(get_raw(panel.file.as_ref().unwrap()), Some(0));
+        assert_eq!(panel.backend.as_ref().unwrap().get_raw(), Some(0));
         assert_eq!(read_restore(), Some(original));
         assert!(panel.on());
-        assert_eq!(get_raw(panel.file.as_ref().unwrap()), Some(original));
+        assert_eq!(panel.backend.as_ref().unwrap().get_raw(), Some(original));
         assert!(read_restore().is_none());
 
         assert!(panel.off());
         restore().unwrap();
-        assert_eq!(get_raw(panel.file.as_ref().unwrap()), Some(original));
+        assert_eq!(panel.backend.as_ref().unwrap().get_raw(), Some(original));
         assert!(read_restore().is_none());
     }
 }

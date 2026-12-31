@@ -288,9 +288,8 @@ pub struct Settings {
     pub(crate) error: Option<String>,
 }
 
-/// The wired USB mode is temporarily hidden from Devices in v1.2.0 while the
-/// H700/ADB backend is validated. Set this to true to expose the row again.
-const WIRED_MODE_ENABLED: bool = false;
+/// Expose wired USB mode on supported TrimUI models (`tg5040` / `tg5050`).
+const WIRED_MODE_ENABLED: bool = true;
 
 /// Whether Devices should show the wired USB row on `model`.
 ///

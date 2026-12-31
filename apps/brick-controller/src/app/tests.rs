@@ -90,8 +90,9 @@ fn the_wired_row_is_hidden_when_the_model_has_no_backend() {
 }
 
 #[test]
-fn the_wired_row_is_temporarily_hidden_for_v1_2_0() {
-    assert!(!wired_enabled(Model::Brick));
+fn the_wired_row_is_enabled_on_trimui_and_hidden_on_h700() {
+    assert!(wired_enabled(Model::Brick));
+    assert!(wired_enabled(Model::SmartProS));
     assert!(!wired_enabled(Model::Rg40xxH));
 }
 

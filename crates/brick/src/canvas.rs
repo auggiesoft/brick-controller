@@ -109,6 +109,7 @@ enum Target {
         len: usize,
         file: std::fs::File,
     },
+    Drm(crate::drm::DrmOutput),
 }
 
 pub struct Canvas {
@@ -146,11 +147,7 @@ impl Canvas {
         if unsafe { libc::ioctl(fd, FBIOGET_FSCREENINFO as _, &mut fix) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let stride = if fix.line_length > 0 {
-            fix.line_length as usize
-        } else {
-            var.xres as usize * BPP
-        };
+        let stride = resolve_stride(var.xres as usize, fix.line_length as usize);
 
         let buffers = if var.yres_virtual >= var.yres * 2 {
             2
@@ -187,6 +184,19 @@ impl Canvas {
         })
     }
 
+    /// Open a Linux DRM/KMS display via double-buffered dumb buffers.
+    pub fn open_drm(path: &str) -> io::Result<Self> {
+        let drm = crate::drm::DrmOutput::open(path)?;
+        Ok(Self {
+            width: drm.width,
+            height: drm.height,
+            stride: drm.stride,
+            buffers: 2,
+            back: 0,
+            target: Target::Drm(drm),
+        })
+    }
+
     /// For running without a panel: the host-side headless mode and the tests.
     pub fn in_memory(width: usize, height: usize) -> Self {
         Self {
@@ -208,15 +218,20 @@ impl Canvas {
     }
 
     fn back_offset(&self) -> usize {
-        self.back * self.stride * self.height
+        match &self.target {
+            Target::Drm(_) => 0,
+            _ => self.back * self.stride * self.height,
+        }
     }
 
     fn buffer_mut(&mut self) -> &mut [u8] {
+        let back = self.back;
         match &mut self.target {
             Target::Memory(v) => v.as_mut_slice(),
             Target::Mapped { ptr, len, .. } => unsafe {
                 std::slice::from_raw_parts_mut(*ptr, *len)
             },
+            Target::Drm(drm) => drm.buffer_mut(back),
         }
     }
 
@@ -224,6 +239,7 @@ impl Canvas {
         match &self.target {
             Target::Memory(v) => v.as_slice(),
             Target::Mapped { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            Target::Drm(drm) => drm.buffer(self.back),
         }
     }
 
@@ -421,6 +437,11 @@ impl Canvas {
 
     /// Make the drawn buffer visible, then switch drawing to the other one.
     pub fn flush(&mut self) -> io::Result<()> {
+        if let Target::Drm(drm) = &self.target {
+            drm.present(self.back)?;
+            self.back = (self.back + 1) % self.buffers;
+            return Ok(());
+        }
         if self.buffers < 2 {
             return Ok(());
         }
@@ -446,9 +467,30 @@ impl Canvas {
     }
 }
 
+/// Some rotated sunxi DRM fbdev drivers (such as the Smart Pro S `tg5050`
+/// after `lcd rotate 1`) keep `fix.line_length` at the pre-rotation portrait
+/// width (720 * 4 = 2880) while reporting landscape `xres = 1280`. Clamping to
+/// `width * BPP` prevents row writes from overflowing the stride.
+fn resolve_stride(width: usize, line_length: usize) -> usize {
+    let min_stride = width * BPP;
+    if line_length >= min_stride {
+        line_length
+    } else {
+        min_stride
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_stride_never_falls_below_row_width() {
+        assert_eq!(resolve_stride(1024, 0), 4096);
+        assert_eq!(resolve_stride(1280, 2880), 5120);
+        assert_eq!(resolve_stride(1024, 4096), 4096);
+        assert_eq!(resolve_stride(1024, 4608), 4608);
+    }
 
     fn pixel(c: &Canvas, x: usize, y: usize) -> (u8, u8, u8) {
         let rgb = c.snapshot_rgb();

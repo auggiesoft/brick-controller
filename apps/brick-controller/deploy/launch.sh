@@ -135,6 +135,7 @@ cleanup() {
         sh "$NEXTUI_BT_INIT" start >>"$LOG" 2>&1
     fi
     sync
+    rm -f /tmp/stay_awake
     if [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
         rm -f "$PIDFILE"
     fi
@@ -142,6 +143,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Keep NextUI's idle-sleep daemon from suspending the handheld during a
+# controller session while the screen is intentionally dark.
+echo 1 >/tmp/stay_awake
 
 # A killed launcher may have left the dedicated daemon running, or no daemon
 # at all if it died during a profile switch. Recover before sampling NextUI.
@@ -151,13 +156,13 @@ if ! "$DIR/brick-controller" restore >>"$LOG" 2>&1; then
 fi
 pidof bluetoothd >/dev/null 2>&1 && BT_WAS_ON=1
 
-if [ "${PLATFORM:-}" = h700 ] && [ "$BT_WAS_ON" = 0 ] && [ -n "$NEXTUI_BT_INIT" ]; then
+if { [ "${PLATFORM:-}" = h700 ] || [ "${PLATFORM:-}" = tg5050 ]; } && [ "$BT_WAS_ON" = 0 ] && [ -n "$NEXTUI_BT_INIT" ]; then
     BT_STARTED=1
     # Tell the binary that this daemon belongs to the wrapper: at exit it must
     # stop it, not restore NextUI's stack.
     export BRICK_CONTROLLER_BT_STARTED=1
     if ! sh "$NEXTUI_BT_INIT" start >>"$LOG" 2>&1; then
-        echo "launch: could not initialize H700 Bluetooth" >>"$LOG"
+        echo "launch: could not initialize ${PLATFORM} Bluetooth" >>"$LOG"
         exit 1
     fi
 fi

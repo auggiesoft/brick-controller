@@ -66,13 +66,13 @@ impl Model {
 
     /// Whether this build has a layout and hardware path for the model.
     ///
-    /// The Smart Pro shares `tg5040` with the Brick but uses a 1280×720 panel;
-    /// until its layout exists, starting would draw a cropped 1024×768
-    /// interface and take Bluetooth away from NextUI for nothing. `Unknown`
-    /// stays allowed so a manual launch outside NextUI keeps the Brick path,
-    /// but an H700 that is not the known RG40XX H is refused.
+    /// The original Smart Pro (`tg5040`) has not been validated yet; the Smart
+    /// Pro S (`tg5050`) is enabled with widescreen scaling, sysfs backlight
+    /// and PWM rumble. `Unknown` stays allowed so a manual launch outside
+    /// NextUI keeps the Brick path, but an H700 that is not the known RG40XX H
+    /// is refused.
     pub fn is_supported(self) -> bool {
-        !matches!(self, Self::SmartPro | Self::SmartProS | Self::H700Unknown)
+        !matches!(self, Self::SmartPro | Self::H700Unknown)
     }
 
     /// The motor voltage to use while this application owns the rumble path.
@@ -120,10 +120,10 @@ mod tests {
     fn unsupported_models_are_refused() {
         assert!(Model::Brick.is_supported());
         assert!(Model::BrickPro.is_supported());
+        assert!(Model::SmartProS.is_supported());
         assert!(Model::Rg40xxH.is_supported());
         assert!(Model::Unknown.is_supported());
         assert!(!Model::SmartPro.is_supported());
-        assert!(!Model::SmartProS.is_supported());
         assert!(!Model::H700Unknown.is_supported());
     }
 

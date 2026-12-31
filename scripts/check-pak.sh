@@ -71,8 +71,8 @@ case "$REPO_URL" in
         exit 1
         ;;
 esac
-jq -e '.platforms | index("tg5040") != null and index("h700") != null' "$PAK_JSON" >/dev/null || {
-    echo "pak.json: platforms must include tg5040 and h700" >&2
+jq -e '.platforms | index("tg5040") != null and index("tg5050") != null and index("h700") != null' "$PAK_JSON" >/dev/null || {
+    echo "pak.json: platforms must include tg5040, tg5050 and h700" >&2
     exit 1
 }
 if [ -n "$VERSION" ] && [ "$PAK_VERSION" != "$VERSION" ]; then

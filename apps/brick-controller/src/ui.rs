@@ -34,13 +34,14 @@ const KEY_SIZE: f32 = 27.0;
 const TITLE_SIZE: f32 = 72.0;
 const ROW_H: i32 = 90;
 
-/// Scale from the 1024-wide reference layout to the actual panel.
+/// Scale from the 1024×768 reference layout to the actual panel.
 ///
 /// Every metric in the UI is written against 1024×768, which is the Brick's
-/// native resolution. The same factor scales text sizes in `app::run`, so the
-/// layout and the glyphs shrink or grow together.
+/// native resolution. Fitting both axes keeps 16:9 panels such as the Smart
+/// Pro S (1280×720) from overflowing rows into the footer while preserving
+/// the exact 1.0x and 0.625x scales on 4:3 panels.
 pub fn layout_scale(canvas: &Canvas) -> f32 {
-    canvas.width() as f32 / 1024.0
+    (canvas.width() as f32 / 1024.0).min(canvas.height() as f32 / 768.0)
 }
 
 /// Scale a layout value from the 1024-wide reference to the actual panel.
@@ -105,5 +106,17 @@ fn stroke(
             width / 2,
             colour,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_scale_fits_both_4_by_3_and_16_by_9_panels() {
+        assert_eq!(layout_scale(&Canvas::in_memory(1024, 768)), 1.0);
+        assert_eq!(layout_scale(&Canvas::in_memory(640, 480)), 0.625);
+        assert_eq!(layout_scale(&Canvas::in_memory(1280, 720)), 720.0 / 768.0);
     }
 }
